@@ -22,10 +22,9 @@ const OTA_BINARY_PATH: &str = "/opt/simadmin/simadmin";
 const OTA_WWW_PATH: &str = "/opt/simadmin/www";
 const OTA_META_PATH: &str = "/opt/simadmin/meta.json";
 const OTA_SERVICE_NAME: &str = "simadmin.service";
-const NM_CONF_DIR: &str = "/etc/NetworkManager/conf.d";
 const NM_CONF_PATH: &str = "/etc/NetworkManager/conf.d/99-simadmin-unmanaged-modem.conf";
-const NM_UNMANAGED_WWAN_CONFIG: &str = "[keyfile]\nunmanaged-devices=interface-name:wwan*\n";
 const LATEST_RELEASE_API: &str = "https://api.github.com/repos/3899/SimAdmin/releases/latest";
+const CURRENT_TARGET_TRIPLE: &str = env!("APP_TARGET_TRIPLE");
 const BEIJING_UTC_OFFSET_SECONDS: i32 = 8 * 60 * 60;
 const UPDATE_CHECK_HOURS: [u32; 2] = [9, 18];
 const OTA_HTTP_TIMEOUT_SECS: u64 = 30;
@@ -179,37 +178,82 @@ pub fn ota_request_urls(
 
 pub fn is_supported_ota_asset(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower.ends_with(".tar.gz") || lower.ends_with(".tgz") || lower.ends_with(".zip")
+    lower.starts_with("simadmin")
+        && (lower.ends_with(".tar.gz") || lower.ends_with(".tgz") || lower.ends_with(".zip"))
+}
+
+fn ota_asset_score(name: &str, target: &str, target_edition: Option<&str>) -> Option<u8> {
+    if !is_supported_ota_asset(name) {
+        return None;
+    }
+
+    let lower = name.to_ascii_lowercase();
+    let edition = target_edition.unwrap_or("standard");
+    let is_wfc = edition.eq_ignore_ascii_case("wfc")
+        || edition.to_ascii_lowercase().contains("wfc");
+
+    let edition_match = if is_wfc {
+        lower.contains("wfc")
+    } else {
+        !lower.contains("wfc")
+    };
+
+    if !edition_match {
+        return None;
+    }
+
+    let target = target.to_ascii_lowercase();
+
+    // A fully-qualified package for another libc/ABI (e.g. unknown-linux-gnu vs unknown-linux-musl)
+    // is not a compatible match and must be rejected.
+    if lower.contains("unknown-linux-") && !lower.contains(&target) {
+        return None;
+    }
+
+    let arch_keywords: &[&str] = match target.as_str() {
+        "aarch64-unknown-linux-musl" => &["arm64", "aarch64"],
+        "x86_64-unknown-linux-musl" => &["amd64", "x86_64"],
+        _ => &[],
+    };
+
+    if arch_keywords.iter().any(|k| lower.contains(k)) {
+        return Some(3);
+    }
+
+    // `simadmin.tar.gz` was the historical aarch64-only release name. Keep it
+    // as an arm64 fallback, but never install it on x86_64.
+    if target == "aarch64-unknown-linux-musl"
+        && matches!(
+            lower.as_str(),
+            "simadmin.tar.gz" | "simadmin.tgz" | "simadmin.zip" | "simadmin-wfc.tar.gz"
+        )
+    {
+        return Some(1);
+    }
+
+    None
+}
+
+fn supported_release_asset_for_target<'a>(
+    release: &'a OtaLatestReleaseResponse,
+    target: &str,
+    target_edition: Option<&str>,
+) -> Option<&'a OtaReleaseAsset> {
+    release
+        .assets
+        .iter()
+        .filter_map(|asset| {
+            ota_asset_score(&asset.name, target, target_edition).map(|score| (score, asset))
+        })
+        .max_by_key(|(score, _)| *score)
+        .map(|(_, asset)| asset)
 }
 
 pub fn supported_release_asset<'a>(
     release: &'a OtaLatestReleaseResponse,
     target_edition: Option<&str>,
 ) -> Option<&'a OtaReleaseAsset> {
-    let target_edition = target_edition.unwrap_or("standard");
-    let is_wfc = target_edition.eq_ignore_ascii_case("wfc")
-        || target_edition.to_ascii_lowercase().contains("wfc");
-
-    if is_wfc {
-        if let Some(asset) = release.assets.iter().find(|asset| {
-            let lower = asset.name.to_ascii_lowercase();
-            is_supported_ota_asset(&asset.name) && lower.contains("wfc")
-        }) {
-            return Some(asset);
-        }
-    } else {
-        if let Some(asset) = release.assets.iter().find(|asset| {
-            let lower = asset.name.to_ascii_lowercase();
-            is_supported_ota_asset(&asset.name) && !lower.contains("wfc")
-        }) {
-            return Some(asset);
-        }
-    }
-
-    release
-        .assets
-        .iter()
-        .find(|asset| is_supported_ota_asset(&asset.name))
+    supported_release_asset_for_target(release, CURRENT_TARGET_TRIPLE, target_edition)
 }
 
 pub async fn fetch_latest_github_release(
@@ -499,8 +543,8 @@ fn validate_ota_package(meta: &OtaMeta) -> Result<OtaValidation, String> {
     // 前端目录存在即可（MD5 跨平台难以保持一致）
     let frontend_md5_match = true; // 跳过前端 MD5 验证
 
-    // 检查架构（只接受 musl）
-    let arch_match = meta.arch == "aarch64-unknown-linux-musl";
+    // OTA 二进制必须与当前运行实例的编译目标完全一致。
+    let arch_match = meta.arch == CURRENT_TARGET_TRIPLE;
 
     // 比较版本
     let is_newer = compare_versions(&meta.version, CURRENT_VERSION);
@@ -519,8 +563,8 @@ fn validate_ota_package(meta: &OtaMeta) -> Result<OtaValidation, String> {
         }
         if !arch_match {
             errors.push(format!(
-                "Arch mismatch: expected=aarch64-unknown-linux-musl, actual={}",
-                meta.arch
+                "Arch mismatch: expected={}, actual={}",
+                CURRENT_TARGET_TRIPLE, meta.arch
             ));
         }
         Some(errors.join("; "))
@@ -596,7 +640,7 @@ pub fn apply_ota_update(restart_now: bool) -> Result<String, String> {
     chmod_www_tree(OTA_WWW_PATH)?;
 
     install_meta_file()?;
-    let nm_result = configure_networkmanager_modem_unmanaged(restart_now);
+    let nm_result = remove_legacy_networkmanager_modem_unmanaged();
 
     // 清理暂存目录
     let _ = fs::remove_dir_all(OTA_STAGING_DIR);
@@ -616,49 +660,14 @@ pub fn apply_ota_update(restart_now: bool) -> Result<String, String> {
     Ok(message)
 }
 
-fn configure_networkmanager_modem_unmanaged(restart_now: bool) -> String {
-    if !Path::new("/etc/NetworkManager").exists() {
-        return "NetworkManager not installed, unmanaged modem config skipped".to_string();
-    }
-
-    if let Ok(content) = fs::read_to_string(NM_CONF_PATH) {
-        if content == NM_UNMANAGED_WWAN_CONFIG {
-            return "NetworkManager already ignores wwan*".to_string();
+fn remove_legacy_networkmanager_modem_unmanaged() -> String {
+    if Path::new(NM_CONF_PATH).exists() {
+        if let Err(err) = fs::remove_file(NM_CONF_PATH) {
+            return format!("Failed to remove legacy NetworkManager unmanaged modem config: {err}");
         }
+        return "Removed legacy NetworkManager unmanaged modem config".to_string();
     }
-
-    if let Err(err) = fs::create_dir_all(NM_CONF_DIR) {
-        return format!("Failed to create NetworkManager conf.d: {err}");
-    }
-    if let Err(err) = fs::write(NM_CONF_PATH, NM_UNMANAGED_WWAN_CONFIG) {
-        return format!("Failed to write NetworkManager unmanaged modem config: {err}");
-    }
-
-    if !restart_now {
-        return "NetworkManager config written; service restart deferred".to_string();
-    }
-
-    match Command::new("systemctl")
-        .args(["is-active", "--quiet", "NetworkManager.service"])
-        .status()
-    {
-        Ok(status) if status.success() => {
-            match Command::new("systemctl")
-                .args(["restart", "NetworkManager.service"])
-                .output()
-            {
-                Ok(output) if output.status.success() => {
-                    "NetworkManager configured to ignore wwan*, service restarted".to_string()
-                }
-                Ok(output) => format!(
-                    "NetworkManager config written, restart failed: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                ),
-                Err(err) => format!("NetworkManager config written, restart failed: {err}"),
-            }
-        }
-        _ => "NetworkManager configured to ignore wwan*, service not active".to_string(),
-    }
+    "No legacy NetworkManager unmanaged config found".to_string()
 }
 
 fn install_binary_atomic(src: &str, dst: &str) -> Result<(), String> {
@@ -806,6 +815,74 @@ mod tests {
         assert!(compare_versions("v1.0.4", "1.0.3"));
         assert!(!compare_versions("v1.0.3", "1.0.3"));
         assert!(!compare_versions("v1.0.2", "1.0.3"));
+    }
+
+    #[test]
+    fn selects_the_release_asset_for_the_requested_architecture() {
+        let release = OtaLatestReleaseResponse {
+            assets: vec![
+                OtaReleaseAsset {
+                    name: "simadmin.tar.gz".to_string(),
+                    ..Default::default()
+                },
+                OtaReleaseAsset {
+                    name: "simadmin-arm64.tar.gz".to_string(),
+                    ..Default::default()
+                },
+                OtaReleaseAsset {
+                    name: "simadmin-amd64.tar.gz".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        assert_eq!(
+            supported_release_asset_for_target(&release, "aarch64-unknown-linux-musl", None)
+                .map(|asset| asset.name.as_str()),
+            Some("simadmin-arm64.tar.gz")
+        );
+        assert_eq!(
+            supported_release_asset_for_target(&release, "x86_64-unknown-linux-musl", None)
+                .map(|asset| asset.name.as_str()),
+            Some("simadmin-amd64.tar.gz")
+        );
+    }
+
+    #[test]
+    fn generic_legacy_asset_is_arm64_only() {
+        let release = OtaLatestReleaseResponse {
+            assets: vec![OtaReleaseAsset {
+                name: "simadmin.tar.gz".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        assert!(
+            supported_release_asset_for_target(&release, "aarch64-unknown-linux-musl", None)
+                .is_some()
+        );
+        assert!(
+            supported_release_asset_for_target(&release, "x86_64-unknown-linux-musl", None)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn rejects_a_fully_qualified_asset_for_another_abi() {
+        let release = OtaLatestReleaseResponse {
+            assets: vec![OtaReleaseAsset {
+                name: "simadmin-x86_64-unknown-linux-gnu.tar.gz".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        assert!(
+            supported_release_asset_for_target(&release, "x86_64-unknown-linux-musl", None)
+                .is_none()
+        );
     }
 
     #[test]
